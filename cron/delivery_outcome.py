@@ -43,10 +43,13 @@ def _settle_job_record(job_id: str, execution_id: str, delivery_error: Optional[
         status = job.get("last_status")
         if status == "delivery_queued":
             status = "delivery_failed" if delivery_error else "ok"
-        if (status, delivery_error) == (job.get("last_status"), job.get("last_delivery_error")):
+        # The queue row is terminal, so the "still in progress" marker settles with it:
+        # left set, `hermes cron list` reports a delivered send as queued forever.
+        settled = (status, delivery_error, None)
+        if settled == (job.get("last_status"), job.get("last_delivery_error"),
+                       job.get("last_delivery_queued")):
             return True
-        job["last_status"] = status
-        job["last_delivery_error"] = delivery_error
+        job["last_status"], job["last_delivery_error"], job["last_delivery_queued"] = settled
         save_jobs(jobs)
         return True
 
