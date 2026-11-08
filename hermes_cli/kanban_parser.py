@@ -203,6 +203,10 @@ _SPECS = [
         _arg("--provider", dest="provider_override",
              help="Provider the --model belongs to (passed as --provider <name> to "
                   "the worker). Requires --model."),
+        _arg("--reasoning-effort", dest="reasoning_effort",
+             help="Per-task reasoning effort for the worker (minimal, low, medium, "
+                  "high, xhigh, max, ultra, or none). Omit to inherit the profile's "
+                  "agent.reasoning_effort."),
         _arg("--completion-contract", metavar="CONTRACT",
              help="local-only (default), OWNER/REPO for publication, or exact GitHub PR URL; required CI gates done."),
         _arg("--goal", action="store_true", dest="goal_mode",
@@ -257,6 +261,13 @@ _SPECS = [
              help="Provider the model belongs to (worker is spawned with "
                   "--provider <name>). Cleared together with the model."),
     ], help="Set or clear a task's model/provider override (takes effect on the next dispatch)"),
+    _cmd("set-reasoning-effort", [
+        _TASK_ID,
+        _arg("effort", nargs="?",
+             help="Reasoning effort for the worker (minimal, low, medium, high, xhigh, "
+                  "max, ultra, or none to pin thinking off). Omit or pass an empty "
+                  "string to clear and inherit the profile's effort."),
+    ], help="Set or clear a task's per-dispatch reasoning effort"),
     _cmd("reclaim", [_TASK_ID, _RECLAIM_REASON], help="Release an active worker claim on a running task"),
     _cmd("reassign", [
         _TASK_ID,

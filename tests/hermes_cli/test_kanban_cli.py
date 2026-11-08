@@ -289,6 +289,34 @@ def test_run_slash_reclaim_running_task(kanban_home):
 
 
 # ---------------------------------------------------------------------------
+# Reasoning effort CLI surface
+# ---------------------------------------------------------------------------
+
+
+def test_kanban_create_and_set_reasoning_effort(kanban_home):
+    created = json.loads(kc.run_slash(
+        "create 'reasoning task' --assignee alice --reasoning-effort high --json"))
+    assert created["reasoning_effort"] == "high"
+    shown = json.loads(kc.run_slash(f"show {created['id']} --json"))
+    assert shown["task"]["reasoning_effort"] == "high"
+
+    out = kc.run_slash(f"set-reasoning-effort {created['id']} none")
+    assert "none" in out
+    shown = json.loads(kc.run_slash(f"show {created['id']} --json"))
+    assert shown["task"]["reasoning_effort"] == "none"
+
+    out = kc.run_slash(f"set-reasoning-effort {created['id']} inherit")
+    assert "Cleared" in out
+    shown = json.loads(kc.run_slash(f"show {created['id']} --json"))
+    assert shown["task"]["reasoning_effort"] is None
+
+
+def test_kanban_rejects_unknown_reasoning_effort(kanban_home):
+    out = kc.run_slash("create 'bad effort' --reasoning-effort warp --json")
+    assert "reasoning_effort must be one of" in out
+
+
+# ---------------------------------------------------------------------------
 # /kanban help / no-args / unknown-action UX (issue #21794)
 # ---------------------------------------------------------------------------
 
