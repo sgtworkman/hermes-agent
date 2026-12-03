@@ -41,6 +41,13 @@ def build_auth_parser(subparsers, *, cmd_auth: Callable) -> None:
     auth_add.add_argument("--ca-bundle", help="Custom CA bundle for OAuth login")
     auth_list = auth_subparsers.add_parser("list", help="List pooled credentials")
     auth_list.add_argument("provider", nargs="?", help="Optional provider filter")
+    auth_list.add_argument("--stored", action="store_true",
+                           help="Inspect an exact key in this profile without loading or seeding its pool")
+    auth_rename = auth_subparsers.add_parser("rename", help="Rename a stored custom credential pool")
+    auth_rename.add_argument("old_key", help="Exact old custom: pool key")
+    auth_rename.add_argument("new_key", help="Exact new custom: pool key")
+    auth_rename.add_argument("--old-name", required=True, help="Old custom provider display name")
+    auth_rename.add_argument("--new-name", required=True, help="New custom provider display name")
     auth_remove = auth_subparsers.add_parser(
         "remove", help="Remove a pooled credential by index, id, or label")
     auth_remove.add_argument("provider", help="Provider id")

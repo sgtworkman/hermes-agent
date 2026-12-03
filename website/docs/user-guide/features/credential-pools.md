@@ -126,6 +126,8 @@ Each `hermes auth add openai-codex` login becomes its own pool entry, but only *
 | `hermes auth` | Interactive pool management wizard |
 | `hermes auth list` | Show all pools and credentials |
 | `hermes auth list <provider>` | Show a specific provider's pool |
+| `hermes auth list <pool-key> --stored` | Inspect the exact key in this profile without loading, seeding, or borrowing credentials |
+| `hermes auth rename <old-key> <new-key> --old-name <name> --new-name <name>` | Rename a stored `custom:` pool without replacing any credentials |
 | `hermes auth add <provider>` | Add a credential (prompts for type and key) |
 | `hermes auth add <provider> --type api-key --api-key <key>` | Add an API key non-interactively |
 | `hermes auth add <provider> --type oauth` | Add an OAuth credential via browser login |
@@ -142,6 +144,25 @@ Independent Nous pool accounts are rejected before refresh; their tokens and
 cooldowns are preserved. Reauthenticate with `hermes auth add nous --type oauth`
 to update the singleton; this does not refresh an independent account. Other
 providers retain their existing source-specific refresh support.
+
+### Rename a custom endpoint's stored pool
+
+When renaming an existing custom endpoint without changing its URL or credentials,
+update its configured display name separately and rename the stored `custom:` pool:
+
+```bash
+hermes auth rename custom:old-proxy custom:new-proxy --old-name "Old Proxy" --new-name "New Proxy"
+hermes auth list custom:new-proxy --stored
+```
+
+Use the exact stored keys and display names. Rename works only in the selected
+profile's store and does not touch config, create credentials, or merge pools.
+It preserves existing rows, changing only labels equal to the old display name
+and `config:<old-name>` source references. A missing source key is a no-op, and
+an existing destination (even an empty pool) is refused. Pools with suppressed
+sources are refused so a rename cannot silently re-enable a suppressed credential.
+Coordinate the config and pool changes while clients are idle so they do not seed
+the old pool again.
 
 ## Rotation Strategies
 

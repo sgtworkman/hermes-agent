@@ -600,7 +600,78 @@ def _is_free_tier_entry(entry) -> bool:
     return is_guest_state(getattr(entry, "extra", None))
 
 
+def _validate_custom_pool_key(key: str, name: str) -> None:
+    if not key.startswith(CUSTOM_POOL_PREFIX):
+        raise SystemExit("Only exact custom: pool keys can be renamed.")
+    if not name or not name.isprintable() or key != f"{CUSTOM_POOL_PREFIX}{_normalize_custom_pool_name(name)}":
+        raise SystemExit(f"Pool key {key!r} does not match its display name.")
+
+
+def _rename_pool_rows(rows: list[dict], old_name: str, new_name: str) -> None:
+    old_source, new_source = f"config:{old_name}", f"config:{new_name}"
+    if old_source != new_source:
+        sources = [row.get("source") for row in rows]
+        if old_source in sources and new_source in sources:
+            raise SystemExit("The pool already contains the destination config source.")
+    for row in rows:
+        if row.get("label") == old_name:
+            row["label"] = new_name
+        if row.get("source") == old_source:
+            row["source"] = new_source
+
+
+def auth_rename_command(args) -> None:
+    old, new = args.old_key, args.new_key
+    old_name, new_name = args.old_name.strip(), args.new_name.strip()
+    _validate_custom_pool_key(old, old_name)
+    _validate_custom_pool_key(new, new_name)
+    if old == new:
+        print("Pool keys are identical; no changes made.")
+        return
+    # Work on raw, locally owned rows, not load_pool(): runtime resolution can
+    # seed, borrow, normalize or rotate rows. The regular auth lock + atomic
+    # save make the key and metadata changes one transaction.
+    with auth_mod._auth_store_lock():
+        store = auth_mod._load_auth_store()
+        pools = store.get("credential_pool")
+        if not isinstance(pools, dict) or old not in pools:
+            print(f"Pool {old} not found in this profile; no changes made.")
+            return
+        if new in pools:
+            raise SystemExit(f"Pool {new} already exists in this profile; no changes made.")
+        suppressed = store.get("suppressed_sources")
+        if isinstance(suppressed, dict) and suppressed.get(old):
+            raise SystemExit(f"Pool {old} has suppressed credential sources; no changes made.")
+        rows = pools[old]
+        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+            raise SystemExit(f"Pool {old} has invalid stored rows; no changes made.")
+        _rename_pool_rows(rows, old_name, new_name)
+        pools[new] = pools.pop(old)
+        auth_mod._save_auth_store(store)
+    print(f"Renamed {old} to {new} ({len(rows)} credentials).")
+
+
+def _list_stored_pool(provider: str) -> None:
+    if not provider:
+        raise SystemExit("Pass the exact pool key with --stored.")
+    pools = auth_mod._load_auth_store().get("credential_pool")
+    if not isinstance(pools, dict) or provider not in pools:
+        print(f"Pool {provider} not found in this profile.")
+        return
+    rows = pools[provider]
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        raise SystemExit(f"Pool {provider} has invalid stored rows.")
+    print(f"{provider} ({len(rows)} credentials):")
+    for index, row in enumerate(rows, start=1):
+        print(f"  #{index}  {row.get('label', '')} {row.get('auth_type', '')} "
+              f"id={row.get('id', '')} priority={row.get('priority', '')} "
+              f"{_display_source(row.get('source') or '')}".rstrip())
+
+
 def auth_list_command(args) -> None:
+    if getattr(args, "stored", False):
+        _list_stored_pool(getattr(args, "provider", "") or "")
+        return
     provider_filter = _typed_provider(getattr(args, "provider", "") or "", listed=True)
     if provider_filter:
         providers = [provider_filter]
@@ -1075,7 +1146,7 @@ def auth_upgrade_command(args) -> None:
 
 
 _AUTH_ACTIONS = {
-    "add": auth_add_command, "list": auth_list_command, "remove": auth_remove_command,
+    "add": auth_add_command, "list": auth_list_command, "remove": auth_remove_command, "rename": auth_rename_command,
     "reset": auth_reset_command, "priority": auth_priority_command, "refresh": auth_refresh_command, "status": auth_status_command,
     "logout": auth_logout_command, "disconnect": auth_disconnect_command, "upgrade": auth_upgrade_command}
 
