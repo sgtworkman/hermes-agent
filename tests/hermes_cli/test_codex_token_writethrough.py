@@ -85,6 +85,68 @@ def test_profile_owned_grant_stays_local(profile_env):
     assert _read(root_path)["providers"]["openai-codex"]["tokens"] == _pair("root")
 
 
+def _stale_error_marker() -> dict:
+    return {
+        "provider": "openai-codex",
+        "code": "refresh_token_reused",
+        "message": "Codex refresh token was already consumed by another client",
+        "relogin_required": True,
+        "at": "2026-01-01T00:00:00Z",
+    }
+
+
+def test_successful_save_clears_stale_last_auth_error(profile_env):
+    """A successful token save supersedes an earlier terminal failure.
+
+    The profile owns its openai-codex block and still carries the quarantine
+    marker from an old failed refresh; saving fresh tokens must drop it so
+    auth.json stops claiming ``relogin_required`` alongside a working grant
+    (provider auth health short-circuits on that marker).
+    """
+    profile_path, root_path = profile_env
+    _write(profile_path, {
+        "version": 1,
+        "providers": {
+            "openai-codex": {
+                "auth_mode": "chatgpt",
+                "tokens": _pair("old"),
+                "last_refresh": "2026-01-01T00:00:00Z",
+                "last_auth_error": _stale_error_marker(),
+            },
+        },
+    })
+    _write(root_path, {"version": 1, "providers": {}})
+
+    auth._save_codex_tokens(_pair("fresh"), last_refresh="2026-08-16T00:00:00Z")
+
+    state = _read(profile_path)["providers"]["openai-codex"]
+    assert state["tokens"] == _pair("fresh")
+    assert "last_auth_error" not in state
+
+
+def test_root_write_back_clears_stale_last_auth_error(profile_env):
+    """Same contract on the root-only write-back path (grant resolved from root)."""
+    profile_path, root_path = profile_env
+    _write(profile_path, {"version": 1, "providers": {}})
+    _write(root_path, {
+        "version": 1,
+        "providers": {
+            "openai-codex": {
+                "auth_mode": "chatgpt",
+                "tokens": _pair("old"),
+                "last_refresh": "2026-01-01T00:00:00Z",
+                "last_auth_error": _stale_error_marker(),
+            },
+        },
+    })
+
+    auth._save_codex_tokens(_pair("fresh"), last_refresh="2026-08-16T00:00:00Z", write_through=True)
+
+    state = _read(root_path)["providers"]["openai-codex"]
+    assert state["tokens"] == _pair("fresh")
+    assert "last_auth_error" not in state
+
+
 class _RotatingEndpoint:
     """Token endpoint that rotates ``old-rt`` once and rejects any replay of a consumed token."""
 
