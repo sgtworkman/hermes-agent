@@ -16,6 +16,7 @@ import {
 import {
   collectRelaunchArgs,
   describeUpdaterHandoffFailure,
+  kickstartUpdateAgent,
   killHandoffTree,
   observeUpdaterHandoff,
   resolveInstallationLauncher,
@@ -445,6 +446,33 @@ export function createCheckoutStrategy(deps: CheckoutStrategyDeps): CheckoutStra
 
     if (!status.supported || status.error) {
       return { ok: false, error: status.error ?? status.reason, message: status.message }
+    }
+
+    // Only a trusted launch environment can delegate, never an IPC payload
+    // or a command read from the checkout. The agent owns the whole update,
+    // including the decision to skip it. Don't claim a marker or quit first.
+    const agent = process.env.HERMES_DESKTOP_UPDATE_LAUNCH_AGENT
+
+    if (deps.isMac && agent !== undefined) {
+      const conflict = await updateHandoffConflict(deps.hermesHome)
+
+      if (conflict) {
+        return { ok: false, error: 'update-already-running', message: conflict.message }
+      }
+
+      try {
+        await kickstartUpdateAgent(agent)
+      } catch {
+        const message = 'Could not start the configured update LaunchAgent. No in-app update was attempted.'
+        deps.rememberLog(`[updates] ${message}`)
+
+        return { ok: false, error: 'update-agent-unavailable', message }
+      }
+
+      const message = 'The update agent will check whether it is safe to update. Installation may be deferred.'
+      deps.rememberLog(`[updates] delegated source update to ${agent}`)
+
+      return { ok: true, deferred: true, message }
     }
 
     const branch: string = status.branch ?? deps.defaultUpdateBranch

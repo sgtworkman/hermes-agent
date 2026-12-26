@@ -11,6 +11,7 @@ import {
 import { existsSync, realpathSync, statSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { promisify } from 'node:util'
 
 /** Historical layouts still matter when uninstalling or migrating a source install. */
 export function resolveVenvDir(updateRoot: string): string {
@@ -32,6 +33,15 @@ export function resolveVenvDir(updateRoot: string): string {
 import { resolveProbeTimeoutMs } from './backend-probes'
 import { platformDefaultHermesHome } from './data-paths'
 import { hiddenWindowsChildOptions } from './windows-child-options'
+
+/** Ask launchd to start an existing user job, never replace a running one (-k). */
+export async function kickstartUpdateAgent(label: string): Promise<void> {
+  if (!process.getuid || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(label)) {
+    throw new Error('Invalid update LaunchAgent label')
+  }
+
+  await promisify(execFile)('/bin/launchctl', ['kickstart', `gui/${process.getuid()}/${label}`], { timeout: 10_000 })
+}
 
 /** Exact installation identity; PATH may refer to another checkout. */
 export function resolveInstallationLauncher(

@@ -982,6 +982,14 @@ export async function applyUpdates(opts: DesktopUpdateApplyOptions = {}): Promis
         setUpdateOverlayOpen(false)
         resetUpdateApplyState()
 
+        if (result.deferred) {
+          if (result.message) {
+            notify({ durationMs: 8000, id: UPDATE_TOAST_ID, kind: 'info', message: result.message })
+          }
+
+          return result
+        }
+
         if (result.updateAvailable === false) {
           return result
         }

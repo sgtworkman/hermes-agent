@@ -1180,6 +1180,8 @@ export interface DesktopUpdateApplyOptions {
 
 export interface DesktopUpdateApplyResult {
   ok: boolean
+  /** A scheduler accepted the request; no install has been confirmed. */
+  deferred?: boolean
   /** False when the apply-time check found nothing to install. */
   updateAvailable?: boolean
   branch?: string

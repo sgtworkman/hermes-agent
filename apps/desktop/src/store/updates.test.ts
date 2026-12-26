@@ -1023,6 +1023,15 @@ describe('applyUpdates terminal state', () => {
     expect(notifySpy).not.toHaveBeenCalled()
   })
 
+  it('closes a delegated request without claiming an install or waiting for restart', async () => {
+    applyMock.mockResolvedValue({ ok: true, deferred: true, message: 'Waiting for an idle window.' })
+    await applyUpdates()
+    expect($updateApply.get().applying).toBe(false)
+    expect($updateOverlayOpen.get()).toBe(false)
+    expect(notifySpy).toHaveBeenCalledTimes(1)
+    expect(notifySpy.mock.calls[0]?.[0]).toMatchObject({ kind: 'info', message: 'Waiting for an idle window.' })
+  })
+
   it('does not claim an installation when the Store reports no remaining update', async () => {
     applyMock.mockResolvedValue({ ok: true, updateAvailable: false })
     await applyUpdates()

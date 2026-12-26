@@ -190,6 +190,21 @@ hermes config set updates.check false
 
 This suppresses both cached update notices and passive update-check network requests. The default is `true`. Explicit `hermes update --check` and `hermes update` still work; this setting does not control the Desktop application's updater.
 
+### Delegate macOS source updates to a scheduled job
+
+If an existing LaunchAgent manages your source checkout, set
+`HERMES_DESKTOP_UPDATE_LAUNCH_AGENT` to its label in Desktop's launch environment
+(for example, `org.example.hermes-update`). Restart Desktop to pick up the setting.
+The job must already be loaded in your GUI domain and target the same installation.
+It owns update checks, idle and cooldown policy, any gateway restart, and app refresh.
+No branch, channel or other arguments are forwarded to the job.
+
+An in-app source update request then asks launchd to start the job without
+restarting an existing run. Desktop stays open. Acceptance is not proof of an
+install: the job can skip or defer the request. An invalid label or failed request
+never falls back to the built-in updater. Remove the variable and relaunch Desktop
+to restore the usual handoff. Bundled apps and CLI updates are unaffected.
+
 ### What happens during an update
 
 For an admitted source checkout, `hermes update` runs these phases:

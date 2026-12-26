@@ -69,6 +69,76 @@ function scriptTakesMarker(home: string, options: Parameters<typeof updaterProce
   fs.writeFileSync(markerPath(home), `${process.ppid}\n${options.env?.HERMES_UPDATE_STARTED_AT}\n`)
 }
 
+it('never falls back to an unguarded hand-off for an invalid LaunchAgent setting', async () => {
+  const { root, deps } = handoffFixture(false)
+  const spawn = vi.spyOn(updaterProcess, 'spawnUpdaterProcess').mockImplementation(() => {
+    throw new Error('unguarded update spawn')
+  })
+  vi.stubEnv('HERMES_DESKTOP_UPDATE_LAUNCH_AGENT', 'system/other')
+
+  try {
+    const result = await createCheckoutStrategy({ ...deps, isMac: true }).apply()
+    expect(result).toMatchObject({ ok: false, error: 'update-agent-unavailable' })
+    expect(spawn).not.toHaveBeenCalled()
+    expect(deps.markQuittingForHandoff).not.toHaveBeenCalled()
+    expect(fs.existsSync(markerPath(deps.hermesHome))).toBe(false)
+  } finally {
+    vi.unstubAllEnvs()
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+it.each([true, false])('keeps the app open when LaunchAgent dispatch succeeds=%s', async accepted => {
+  const { root, deps } = handoffFixture(false)
+  const start = vi.spyOn(updaterProcess, 'kickstartUpdateAgent').mockImplementation(async () => {
+    if (!accepted) {
+      throw new Error('service not loaded')
+    }
+  })
+  const spawn = vi.spyOn(updaterProcess, 'spawnUpdaterProcess').mockImplementation(() => {
+    throw new Error('unguarded update spawn')
+  })
+  vi.stubEnv('HERMES_DESKTOP_UPDATE_LAUNCH_AGENT', 'org.example.safe-update')
+  deps.preflightStateDb = vi.fn()
+  deps.stopBackendsForUpdate = vi.fn()
+
+  try {
+    const result = await createCheckoutStrategy({ ...deps, isMac: true }).apply()
+    expect(result).toMatchObject(
+      accepted ? { ok: true, deferred: true } : { ok: false, error: 'update-agent-unavailable' }
+    )
+    expect(result.handedOff).not.toBe(true)
+    expect(start).toHaveBeenCalledExactlyOnceWith('org.example.safe-update')
+    expect(deps.preflightStateDb).not.toHaveBeenCalled()
+    expect(deps.stopBackendsForUpdate).not.toHaveBeenCalled()
+    expect(spawn).not.toHaveBeenCalled()
+    expect(deps.markQuittingForHandoff).not.toHaveBeenCalled()
+    expect(deps.quit).not.toHaveBeenCalled()
+    expect(fs.existsSync(markerPath(deps.hermesHome))).toBe(false)
+  } finally {
+    vi.unstubAllEnvs()
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+it('does not dispatch a LaunchAgent over a live update marker', async () => {
+  const { root, deps } = handoffFixture(false)
+  const start = vi.spyOn(updaterProcess, 'kickstartUpdateAgent').mockResolvedValue(undefined)
+  vi.stubEnv('HERMES_DESKTOP_UPDATE_LAUNCH_AGENT', 'org.example.safe-update')
+  const owner = `${process.ppid}\n${Math.floor(Date.now() / 1000)}\n`
+  fs.writeFileSync(markerPath(deps.hermesHome), owner)
+
+  try {
+    const result = await createCheckoutStrategy({ ...deps, isMac: true }).apply()
+    expect(result).toMatchObject({ ok: false, error: 'update-already-running' })
+    expect(start).not.toHaveBeenCalled()
+    expect(fs.readFileSync(markerPath(deps.hermesHome), 'utf8')).toBe(owner)
+  } finally {
+    vi.unstubAllEnvs()
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
 // One gateway per host (#117529): a Desktop served by a remote gateway must
 // tell the hand-off script not to (re)start a local one, and a locally-owned
 // Desktop must keep the default so its gateway comes back after the update.
