@@ -15,6 +15,8 @@ from typing import Any, Callable, Iterable, Optional
 import json
 import time
 
+from hermes_cli.kanban_db_graph import parent_gate_reason
+
 
 # Least → most urgent; sorted outputs put critical first.
 SEVERITY_ORDER = ("warning", "error", "critical")
@@ -591,6 +593,42 @@ def _rule_running_with_open_parents(task, events, runs, now, cfg) -> list[Diagno
     )]
 
 
+def _rule_stalled_parent_gate(task, events, runs, now, cfg) -> list[Diagnostic]:
+    """Warn only when no ordinary unfinished prerequisite remains."""
+    if _task_field(task, "status") != "todo":
+        return []
+    stale_days = _positive_int(cfg.get("parent_stale_days"), DEFAULT_CONFIG["parent_stale_days"])
+    blockers = []
+    labels = []
+    for parent in (cfg.get("_graph") or {}).get("parents", []):
+        pid, status = parent.get("id"), parent.get("status")
+        if status in ("done", "archived"):
+            continue
+        if not pid or not status:
+            return []
+        reason = parent_gate_reason(pid, status, cfg)
+        last = parent.get("last_activity_at")
+        days = max(0, now - last) // 86400 if last is not None else None
+        if not reason:
+            if days is None or days < stale_days:
+                return []
+            reason = "stale"
+        label = status if reason == status else f"{status}, {reason}"
+        if days is not None:
+            label += f", unchanged {days} day" + ("" if days == 1 else "s")
+        labels.append(f"{pid} ({label})")
+        blockers.append({"id": pid, "status": status, "reason": reason, "last_activity_at": last})
+    if not blockers:
+        return []
+    return [Diagnostic(
+        kind="stalled_parent_gate", severity="warning",
+        title="Task gated on " + ", ".join(labels),
+        detail="Check whether these parents will finish. Unlink only unintended dependencies.",
+        actions=[_cli_hint("Inspect the first parent", f"hermes kanban show {blockers[0]['id']}")],
+        first_seen_at=now, last_seen_at=now, count=len(blockers), data={"open_parents": blockers},
+    )]
+
+
 def _rule_stuck_in_blocked(task, events, runs, now, cfg) -> list[Diagnostic]:
     """Blocked for >= cfg["blocked_stale_hours"] (default 24) with no comment
     or unblock since the last ``blocked`` event."""
@@ -816,6 +854,7 @@ _RULES: list[RuleFn] = [
     _rule_repeated_crashes,
     _rule_review_dependency_deadlock,
     _rule_running_with_open_parents,
+    _rule_stalled_parent_gate,
     _rule_stuck_in_blocked,
     _rule_block_unblock_cycling,
     _rule_stranded_in_ready,
@@ -831,6 +870,7 @@ DEFAULT_CONFIG = {
     "spawn_failure_threshold": 2,
     "crash_threshold": 2,
     "blocked_stale_hours": 24,
+    "parent_stale_days": 7,
     # Below 30 min the signal is dominated by tasks about to be claimed on
     # the next dispatcher tick.
     "stranded_threshold_seconds": 30 * 60,
@@ -851,6 +891,7 @@ def config_from_kanban_config(kanban_cfg: Optional[dict]) -> dict:
     ``kanban.failure_limit`` so diagnostics match the dispatcher's breaker."""
     kanban_cfg = kanban_cfg or {}
     diag_cfg = dict(kanban_cfg.get("diagnostics") or {})
+    diag_cfg["evergreen_task_ids"] = kanban_cfg.get("evergreen_task_ids", [])
     diag_cfg.setdefault(
         "failure_limit", kanban_cfg.get("failure_limit", DEFAULT_CONFIG["failure_threshold"]),
     )

@@ -1054,6 +1054,27 @@ mapping, or a cap that is not a whole number. So a `max_spawn: 0` pause holds th
 The interval, failure limit, stale timeout, orphan reconcile and default assignee settings are
 read once at gateway start.
 
+### Avoid waiting forever for a parent
+
+A parent is a prerequisite, not a record of who created the task. If a supervisor
+wakes repeatedly and never finishes, omit it from `parents`. Waking a parent does
+not release its children: the parent must reach `done` or `archived`.
+
+- Creation refuses `scheduled` parents (even with a wake deadline). List perpetual
+  supervisors in `kanban.evergreen_task_ids` to protect against the same mistake
+  while they are awake, e.g. `hermes config set kanban.evergreen_task_ids '["t_12345678"]'`.
+  `kanban.allow_scheduled_parents` (default `false`) explicitly permits both kinds
+  of parent. Set these options in the profile creating the tasks.
+- `hermes kanban diagnostics` and the dashboard show `stalled_parent_gate` for
+  a `todo` child when **every** unfinished parent is scheduled, listed as evergreen,
+  or inactive for `kanban.diagnostics.parent_stale_days` (default 7, positive whole
+  days). A recent event or heartbeat resets the inactivity window. Inactivity alone
+  never prevents creation. The warning also covers pre-existing links and parents
+  parked after creation, even if the creation guard is disabled.
+
+Inspect the listed parents before changing any dependency. Diagnostics never remove
+links, wake parents or promote children.
+
 ### Scheduled parks wake on their deadline
 
 `hermes kanban schedule <id>` (or a worker's `kanban_schedule` tool call) parks a card in

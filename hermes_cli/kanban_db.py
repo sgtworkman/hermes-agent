@@ -1144,7 +1144,7 @@ def create_task(
     resolved in the agent that owns it when the board recorded one;
     an explicit ``"scratch"`` or ``project_id=""`` is a request for no project.
     """
-    from hermes_cli.kanban_db_graph import initial_task_state, inherit_creator_origin
+    from hermes_cli.kanban_db_graph import initial_task_state, inherit_creator_origin, parent_policy
     from hermes_cli.kanban_pr_acceptance import validate_contract
 
     completion_contract = validate_contract(completion_contract)
@@ -1200,6 +1200,7 @@ def create_task(
         if board_default:
             workspace_path = str(board_default)
 
+    policy = parent_policy(parents)
     # Retry once on the extremely unlikely id collision.
     for attempt in range(2):
         task_id = _new_task_id()
@@ -1207,7 +1208,7 @@ def create_task(
             # allow_nested: graph builders compose create_task under one outer
             # commit so the dispatcher never sees a half-built graph.
             with write_txn(conn, allow_nested=True):
-                task_status, tenant = initial_task_state(conn, parents, initial_status, triage, tenant)
+                task_status, tenant = initial_task_state(conn, parents, initial_status, triage, tenant, policy)
                 # Project worktree: fresh dir under the repo + deterministic
                 # branch, instead of the random ``wt/<id>`` worker fallback.
                 if project_obj is not None and workspace_kind == "worktree":
@@ -1589,21 +1590,11 @@ def child_ids(conn: sqlite3.Connection, task_id: str) -> list[str]:
 
 def task_graph_contexts(conn: sqlite3.Connection, task_ids: Iterable[str]) -> dict[str, dict]:
     """Bulk-load compact direct graph state for graph-aware diagnostics."""
-    ordered_ids = list(dict.fromkeys(str(task_id) for task_id in task_ids if task_id))
-    contexts = {task_id: {"parents": [], "children": []} for task_id in ordered_ids}
-    if not ordered_ids:
-        return contexts
+    from hermes_cli.kanban_db_graph import load_graph_neighbors
 
-    placeholders = ",".join("?" for _ in ordered_ids)
-    for bucket, own, other in (("parents", "child_id", "parent_id"), ("children", "parent_id", "child_id")):
-        for row in conn.execute(
-            f"SELECT l.{own} AS owner_id, t.id, t.title, t.status "
-            f"FROM task_links l JOIN tasks t ON t.id = l.{other} "
-            f"WHERE l.{own} IN ({placeholders}) ORDER BY l.{own}, t.id", tuple(ordered_ids),
-        ).fetchall():
-            contexts[row["owner_id"]][bucket].append(
-                {"id": row["id"], "title": row["title"], "status": row["status"]}
-            )
+    contexts = {str(tid): {"parents": [], "children": []} for tid in task_ids if tid}
+    if contexts:
+        load_graph_neighbors(conn, contexts)
     return contexts
 
 

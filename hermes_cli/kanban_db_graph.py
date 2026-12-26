@@ -5,6 +5,66 @@ import sqlite3
 import time
 from typing import Any, Optional
 
+
+def load_graph_neighbors(conn: sqlite3.Connection, contexts: dict) -> None:
+    """Two bulk queries. Only open parents need the indexed latest-event lookup."""
+    from hermes_cli.kanban_db import _to_epoch
+
+    ids = tuple(contexts)
+    placeholders = ",".join("?" for _ in ids)
+    activity = (
+        ", t.created_at, t.started_at, t.last_heartbeat_at, "
+        "CASE WHEN t.status NOT IN ('done', 'archived') THEN "
+        "(SELECT MAX(e.created_at) FROM task_events e WHERE e.task_id = t.id) END AS last_event"
+    )
+    for bucket, own, other in (("parents", "child_id", "parent_id"), ("children", "parent_id", "child_id")):
+        fields = activity if bucket == "parents" else ""
+        for row in conn.execute(
+            f"SELECT l.{own} AS owner_id, t.id, t.title, t.status{fields} "
+            f"FROM task_links l JOIN tasks t ON t.id = l.{other} "
+            f"WHERE l.{own} IN ({placeholders}) ORDER BY l.{own}, t.id", ids,
+        ):
+            node = {key: row[key] for key in ("id", "title", "status")}
+            if bucket == "parents" and row["status"] not in ("done", "archived"):
+                stamps = (_to_epoch(row[k]) for k in ("created_at", "started_at", "last_heartbeat_at", "last_event"))
+                node["last_activity_at"] = max((ts for ts in stamps if ts is not None), default=None)
+            contexts[row["owner_id"]][bucket].append(node)
+
+
+def parent_policy(parents: tuple[str, ...]) -> dict:
+    """Read the creating profile's policy before taking the board write lock."""
+    if not parents:
+        return {}
+    from hermes_cli.config import load_config_readonly
+
+    section = load_config_readonly().get("kanban")
+    return section if isinstance(section, dict) else {}
+
+
+def parent_gate_reason(task_id: str, status: str, config: dict) -> Optional[str]:
+    """Only explicit signals: never infer a perpetual task from age or title."""
+    if status in ("done", "archived"):
+        return None
+    if status == "scheduled":
+        return "scheduled"
+    evergreen = config.get("evergreen_task_ids")
+    if isinstance(evergreen, list) and task_id in evergreen:
+        return "evergreen"
+    return None
+
+
+def _check_parent_gates(rows: dict, policy: dict) -> None:
+    if policy.get("allow_scheduled_parents") is True:
+        return
+    for pid, row in rows.items():
+        reason = parent_gate_reason(pid, row["status"], policy)
+        if reason:
+            raise ValueError(
+                f"Parent {pid} is {reason}; the child may wait forever. Omit this parent "
+                "unless its completion is required (kanban.allow_scheduled_parents)."
+            )
+
+
 def inherit_creator_origin(
     conn: sqlite3.Connection, task_id: str, creator_task_id: Optional[str], *,
     created_at: int,
@@ -24,7 +84,7 @@ def inherit_creator_origin(
 
 def initial_task_state(
     conn: sqlite3.Connection, parents: tuple[str, ...], initial_status: str,
-    triage: bool, tenant: Optional[str],
+    triage: bool, tenant: Optional[str], policy: dict,
 ) -> tuple[str, Optional[str]]:
     """Resolve state and tenant under the creator's write transaction.
 
@@ -40,6 +100,7 @@ def initial_task_state(
         missing = [pid for pid in parents if pid not in rows]
         if missing:
             raise ValueError(f"unknown parent task(s): {', '.join(missing)}")
+        _check_parent_gates(rows, policy)
         if tenant is None:
             tenant = next((rows[pid]["tenant"] for pid in parents if rows[pid]["tenant"]), None)
     if initial_status == "blocked":

@@ -423,7 +423,8 @@ KANBAN_CREATE_SCHEMA = _schema(
                 "until every parent reaches 'done'; then it "
                 "auto-promotes to 'ready'. Typical fan-in: list "
                 "all the researcher task ids when creating a "
-                "synthesizer task."
+                "synthesizer task. Use only real prerequisites: scheduled or "
+                "configured evergreen parents are refused by default."
             ),
         },
         "tenant": _prop("string", (
