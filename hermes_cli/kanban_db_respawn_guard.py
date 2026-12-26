@@ -10,6 +10,7 @@ keep reading/patching ``kanban_db_dispatch.check_respawn_guard``.
 
 from __future__ import annotations
 
+import os
 import re
 import sqlite3
 import time
@@ -45,14 +46,93 @@ _RESPAWN_GUARD_PR_URL_RE = re.compile(
 )
 
 
+def host_overloaded(limit) -> bool:
+    """A best-effort one-minute sample immediately before each claim, including retries."""
+    if type(limit) not in (int, float) or not limit > 0:
+        return False
+    try:
+        load = os.getloadavg()[0]
+    except (AttributeError, OSError):  # not available on every host
+        return False
+    if load > limit:
+        _kb._log.warning("kanban dispatch: one-minute load %s exceeds %s; deferring claim", load, limit)
+        return True
+    return False
+
+
+def _early_loss(conn, task_id, seconds):
+    # The dispatcher may itself have been starved. Measure spawn -> loss, NOT claim -> sweep.
+    if type(seconds) is not int or seconds <= 0:
+        return False
+    row = conn.execute(
+        "SELECT MAX(CASE WHEN e.kind='spawned' THEN e.created_at END), "
+        "MAX(CASE WHEN e.kind='worker_lost' THEN e.created_at END) "
+        "FROM task_events e JOIN tasks t ON t.current_run_id=e.run_id AND e.task_id=t.id "
+        "WHERE t.id=? AND e.kind IN ('spawned','worker_lost')", (task_id,),
+    ).fetchone()
+    start, lost = map(_kb._to_epoch, row)
+    return start is not None and lost is not None and 0 <= lost - start <= seconds
+
+
+def _interruption_cause(conn, task_id, note, settings):
+    from hermes_cli.kanban_owner_recovery import _latest_run_event
+    if _latest_run_event(conn, task_id, "owner_restart"):
+        return "gateway_restart"
+    if note == "owner admission settled interrupted":
+        return "owner_interrupted"
+    if note.startswith("managed worker lost: "):
+        reason = note.removeprefix("managed worker lost: ")
+        if reason in ("runtime_draining", "runtime_retired", "gateway_draining", "gateway_restart"):
+            return "gateway_restart"
+        if _early_loss(conn, task_id, settings.get("infra_worker_loss_seconds")):
+            return "early_worker_loss"
+    return None
+
+
+def record_interruption(conn, task_id, settings, note, error, payload):
+    """After claim release CAS, before closing the run, inside the same write transaction.
+
+    Return None to use normal accounting. Only owner evidence or a submitter event is
+    authoritative, never the worker's free-form output. The cap is independent of the
+    task breaker: even an exhausted retry window must not spend a task failure.
+    """
+    if settings.get("infra_requeue") is not True:
+        return None
+    cause = _interruption_cause(conn, task_id, note, settings)
+    if not cause:
+        return None
+    from hermes_cli.config_defaults import DEFAULT_CONFIG
+    defaults = DEFAULT_CONFIG["kanban"]
+    limit = settings.get("infra_retry_limit", defaults["infra_retry_limit"])
+    window = settings.get("infra_retry_window_seconds", defaults["infra_retry_window_seconds"])
+    if type(limit) is not int or limit < 1 or type(window) is not int or window < 1:
+        return None  # a malformed bound must never create an unlimited retry loop
+    count = conn.execute(
+        "SELECT COUNT(*) FROM task_runs WHERE task_id=? AND outcome='infra_interrupted' "
+        "AND ended_at > ?", (task_id, max(0, int(time.time()) - window)),
+    ).fetchone()[0]
+    exhausted = count >= limit
+    detail = dict(payload, infrastructure=True, cause=cause, retries_used=count,
+                  retry_limit=limit, window_seconds=window, exhausted=exhausted)
+    run_id = _kb._end_run(conn, task_id, outcome="infra_interrupted", error=error, metadata=detail)
+    _kb._append_event(conn, task_id, "infra_interrupted", detail, run_id=run_id)
+    if exhausted:
+        reason = f"Infrastructure retry limit reached ({limit} in {window}s): {cause}"
+        conn.execute("UPDATE tasks SET status='blocked', last_failure_error=? WHERE id=?", (reason, task_id))
+        _kb._append_event(conn, task_id, "blocked", {
+            "reason": reason, "retry_status": payload["retry_status"], "infrastructure": True,
+        }, run_id=run_id)
+    return run_id, exhausted
+
+
 def check_respawn_guard(
     conn: sqlite3.Connection, task_id: str, *, lane: str = "ready",
 ) -> Optional[str]:
     """Return a guard reason if ``task_id`` should NOT be re-spawned, else None.
 
     Called per ready/review row before any claim attempt. Priority order:
-    ``"infrastructure_cooldown"`` (latest run is a ``spawn_failed`` the host
-    refused — no restart-safe scope — within the cooldown; never counted),
+    ``"infrastructure_cooldown"`` (host refused the spawn or interrupted the run
+    within the cooldown; never charged to the task breaker),
     ``"rate_limit_cooldown"`` (latest run ``rate_limited`` within the cooldown;
     checked BEFORE ``blocker_auth`` because the run's own recorded error is
     quota-flavored and would otherwise park the task forever — that path never
@@ -90,7 +170,7 @@ def check_respawn_guard(
         "ORDER BY ended_at DESC, id DESC LIMIT 1",  # runs end on whole seconds: the later insert wins a tie
         (task_id,),
     ).fetchone()
-    infrastructure = (latest_run is not None and latest_run["outcome"] == "spawn_failed"
+    infrastructure = (latest_run is not None and latest_run["outcome"] in ("spawn_failed", "infra_interrupted")
                       and bool(_kb._json_dict(latest_run["metadata"]).get("infrastructure")))
     ended_at = _kb._to_epoch(latest_run["ended_at"]) if infrastructure else None
     if rl_cooldown > 0 and ended_at is not None and (now - ended_at) < rl_cooldown:

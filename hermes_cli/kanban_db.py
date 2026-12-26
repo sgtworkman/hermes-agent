@@ -2268,10 +2268,8 @@ def release_stale_claims(
 ) -> int:
     """Reclaim ``running`` tasks whose claim expired; returns the count reclaimed.
 
-    Every reclaim that actually releases a claim is a non-success attempt and
-    is booked through ``_record_task_failure`` (#111306): a claim that expired
-    without a worker ever spawning otherwise loops claim -> reclaim -> claim
-    with ``consecutive_failures`` stuck at 0, so the breaker never trips.
+    Expiry counts toward the breaker (#111306) even without a spawn, except for
+    confirmed interruptions covered by the opt-in bounded infrastructure budget.
     ``reclaim_task`` (operator path) deliberately resets the counter instead.
 
     A host-local worker that is still alive gets its claim *extended* instead
@@ -2280,17 +2278,9 @@ def release_stale_claims(
     ``DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS`` (wedged; ``_touch_activity``
     keeps any genuinely active worker fresh). Safe to call often.
 
-    Reclaiming a live worker mid-flight produces the spawn- then-immediately-reclaim loop seen on slow
-    models that spend longer than ``DEFAULT_CLAIM_TTL_SECONDS`` inside a single tool-free LLM call (#23025):
-    no tool calls means no ``kanban_heartbeat``, even though the subprocess is healthy.
-    Backstop (#29747 gap 3): if the worker's PID is still alive but its ``last_heartbeat_at`` is stale by
-    more than ``DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS`` (1h), the worker has been making no observable
-    progress and we reclaim anyway — even if ``_pid_alive`` is still true. This catches the
-    wedged-in-a-logic-loop case where the process is technically running but accomplishing nothing.
-    ``_touch_activity`` (run_agent.py) bridges chunk-level liveness into ``last_heartbeat_at`` via #31752,
-    so any genuinely active worker keeps its heartbeat fresh as a side effect of normal API traffic.
-    ``enforce_max_runtime`` and ``detect_crashed_workers`` remain the upper bounds for genuinely wedged or
-    dead workers.
+    A slow tool call can outlive the lease (#23025); chunk-level activity also
+    refreshes the heartbeat (#31752). A stale heartbeat still bounds wedged
+    live workers (#29747); max runtime and crash sweeps remain independent.
     """
     now = int(time.time())
     reclaimed = 0
@@ -2302,7 +2292,10 @@ def release_stale_claims(
         "WHERE status = 'running' AND claim_expires IS NOT NULL "
         "  AND claim_expires < ?", (now,),
     ).fetchall()
-    from hermes_cli.kanban_owner_recovery import owner_reclaim_blocked, owner_reclaim_blocked_after_kill, reclaim_error
+    from hermes_cli.kanban_db_dispatch import _kanban_config
+    from hermes_cli.kanban_db_respawn_guard import record_interruption
+    from hermes_cli.kanban_owner_recovery import owner_reclaim_blocked, owner_reclaim_blocked_after_kill, owner_attempt_note
+    settings = _kanban_config() if stale else {}
     for row in stale:
         if owner_reclaim_blocked(conn, row["id"]):
             continue
@@ -2312,8 +2305,8 @@ def release_stale_claims(
         # observable progress — reclaim even if the PID is alive (logic loop).
         heartbeat_stale = hb is not None and (now - hb) > DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS
         started_at = _row_get(row, "worker_started_at")
-        if (host_local and row["worker_pid"] and _worker_alive(row["worker_pid"], started_at)
-                and not heartbeat_stale):
+        was_alive = host_local and row["worker_pid"] and _worker_alive(row["worker_pid"], started_at)
+        if was_alive and not heartbeat_stale:
             _extend_live_stale_claim(conn, row, now)
             continue
 
@@ -2332,7 +2325,9 @@ def release_stale_claims(
             # changes neither claim_lock nor worker_pid, so the CAS below cannot see it.
             if owner_reclaim_blocked_after_kill(conn, row["id"], signalled=bool(termination.get("termination_attempted"))):
                 continue
-            retry_status, error = _retry_status_for_run(conn, row["id"]), reclaim_error(conn, row["id"], row["claim_lock"])
+            retry_status = _retry_status_for_run(conn, row["id"])
+            note = owner_attempt_note(conn, row["id"])
+            error = f"stale_lock={row['claim_lock']}" + (f" [{note}]" if note else "")
             cur = conn.execute(
                 "UPDATE tasks SET status = ?, claim_lock = NULL, "
                 "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL "
@@ -2344,30 +2339,27 @@ def release_stale_claims(
             )
             if cur.rowcount != 1:
                 continue
-            run_id = _record_reclaim(
-                conn, row["id"], termination,
-                error=error,
-                payload={
-                    "stale_lock": row["claim_lock"],
-                    "worker_pid": _opt_int(row["worker_pid"]),
-                    "claim_expires": _to_epoch(row["claim_expires"]),
-                    "last_heartbeat_at": hb,
-                    "now": now,
-                    "host_local": host_local,
-                    "heartbeat_stale": bool(heartbeat_stale),
-                    "retry_status": retry_status,
-                },
+            payload = {
+                "stale_lock": row["claim_lock"], "worker_pid": _opt_int(row["worker_pid"]),
+                "claim_expires": _to_epoch(row["claim_expires"]), "last_heartbeat_at": hb,
+                "now": now, "host_local": host_local, "heartbeat_stale": bool(heartbeat_stale),
+                "retry_status": retry_status,
+            }
+            # The TTL sweep runs before crash detection. A delayed tick must use the same
+            # budget, but never excuse a worker this sweep itself had to terminate.
+            interruption = None if was_alive else record_interruption(
+                conn, row["id"], settings, note, error, {**payload, **termination},
+            )
+            run_id = interruption[0] if interruption else _record_reclaim(
+                conn, row["id"], termination, error=error, payload=payload,
             )
             reclaimed += 1
-        # Own txn, after the reclaim commit (same shape as ``enforce_max_runtime``):
-        # the run ended without a verdict, so it counts toward the breaker and a
-        # trip flips the task to ``blocked`` + ``gave_up`` on top of ``reclaimed``.
-        _record_task_failure(
-            conn, row["id"], error,
-            outcome="reclaimed", failure_limit=failure_limit,
-            release_claim=False, end_run=False,
-            event_payload_extra={"worker_pid": _opt_int(row["worker_pid"]), "retry_status": retry_status},
-        )
+        if not interruption:
+            _record_task_failure(
+                conn, row["id"], error, outcome="reclaimed", failure_limit=failure_limit,
+                release_claim=False, end_run=False,
+                event_payload_extra={"worker_pid": _opt_int(row["worker_pid"]), "retry_status": retry_status},
+            )
         # Post-commit observer; every non-reclaim branch ``continue``d above.
         if _kanban_observer_consumed("on_kanban_worker_stale_claim"):
             _fire_kanban_lifecycle_hook(

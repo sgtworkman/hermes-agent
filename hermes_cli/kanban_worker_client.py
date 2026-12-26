@@ -47,10 +47,24 @@ class _Claim:
         return time.monotonic() - self.answered
 
 
+def _record_restart(params, board_db):
+    """A restart refusal before admission has no owner ledger entry. Pin it to this run,
+    not the append-only worker log, where a previous attempt's trailer can survive."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect_closing
+    with connect_closing(Path(board_db)) as conn, kb.write_txn(conn):
+        current = conn.execute(
+            "SELECT 1 FROM tasks WHERE id=? AND status='running' AND current_run_id=? AND claim_lock=?",
+            (params['task_id'], params['run_id'], params['claim_lock']),
+        ).fetchone()
+        if current:
+            kb._append_event(conn, params['task_id'], 'owner_restart', {'pid': os.getpid()}, run_id=params['run_id'])
+
+
 async def run(params, board_db):
     from agent.retry_utils import jittered_backoff
     from hermes_cli.gateway_client import connect_gateway, GatewayClientError, outside_restart_wait
-    from hermes_cli.gateway_owner_restart import restartable
+    from hermes_cli.gateway_owner_restart import owner_restarting, restartable
     from websockets.exceptions import WebSocketException
     if os.environ.get('HERMES_TUI_GATEWAY_URL'):
         raise GatewayClientError('Kanban requires the assigned local profile owner')
@@ -86,6 +100,8 @@ async def run(params, board_db):
                 status = getattr(getattr(exc, 'response', None), 'status_code', None)
                 detail = exc if isinstance(exc, GatewayClientError) else type(exc).__name__ + (
                     f' (HTTP {status})' if status else '')
+                if '--report-owner-restart' in sys.argv and owner_restarting(exc):
+                    _record_restart(params, board_db)
                 raise GatewayClientError(f'Kanban owner silent for {claim.silent_for():.0f}s: {detail}') from exc
         else:
             return _exit_code(receipt, params, board_db)

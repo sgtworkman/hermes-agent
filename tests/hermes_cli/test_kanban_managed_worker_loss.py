@@ -306,3 +306,132 @@ def test_a_loss_recorded_against_a_superseded_run_is_dropped(board):
     board.conn.commit()
     record_worker_loss(policy, "managed_worker_failed", pid=1234, bound=False)
     assert count() == 1
+
+
+@pytest.fixture
+def policy(monkeypatch):
+    settings = {"infra_requeue": True, "max_load_average": 16.5, "infra_worker_loss_seconds": 24}
+    monkeypatch.setattr(kbd, "_kanban_config", lambda: settings)
+    monkeypatch.setattr(kbd, "_memory_pressure_level", lambda: "normal")
+    monkeypatch.setattr(kbd, "_profile_exists_fn", lambda: lambda _: True)
+    monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "0")
+    return settings
+
+
+def _dispatch(board):
+    return kbd.dispatch_once(board.conn, spawn_fn=lambda *a, **kw: _absent_pid(), failure_limit=1)
+
+
+def test_drain_under_load_requeues_then_resumes(board, policy, monkeypatch, caplog):
+    run = board.running()
+    board.conn.execute("UPDATE tasks SET max_retries=1")
+    board.conn.commit()
+    monkeypatch.setattr(kbd, "_classify_worker_exit", lambda _: ("nonzero_exit", 1))
+    monkeypatch.setattr(kbd.os, "getloadavg", lambda: (703, 0, 0), raising=False)
+    result = _dispatch(board)
+    task = board.state("t_lost")
+    assert task["status"] == "ready" and task["consecutive_failures"] == 0
+    assert not result.spawned and not result.auto_blocked and not result.crashed
+    assert board.run(run)["outcome"] == "infra_interrupted"
+    assert "703" in caplog.text and "16.5" in caplog.text
+    assert not board.conn.execute("SELECT 1 FROM task_events WHERE kind='gave_up'").fetchone()
+    monkeypatch.setattr(kbd.os, "getloadavg", lambda: (16, 703, 703))
+    assert _dispatch(board).spawned[0][0] == "t_lost"
+
+
+@pytest.mark.parametrize("limit, load, expected", [(0, 703, 1), (16.5, 16.5, 1), (16.5, 17, 0)])
+def test_load_before_first_claim(board, policy, monkeypatch, limit, load, expected):
+    policy["max_load_average"] = limit
+    monkeypatch.setattr(kbd.os, "getloadavg", lambda: (load, 0, 0), raising=False)
+    tid = kb.create_task(board.conn, title="first", assignee="fan")
+    assert len(_dispatch(board).spawned) == expected
+    assert board.state(tid)["status"] == ("running" if expected else "ready")
+    assert board.conn.execute("SELECT COUNT(*) FROM task_runs").fetchone()[0] == expected
+
+
+def test_load_rechecked_between_spawns(board, policy, monkeypatch):
+    samples = iter([1, 703])
+    monkeypatch.setattr(kbd.os, "getloadavg", lambda: (next(samples), 0, 0), raising=False)
+    for title in ("first", "second"):
+        kb.create_task(board.conn, title=title, assignee="fan")
+    assert len(_dispatch(board).spawned) == 1
+
+
+@pytest.mark.parametrize("expiry", [900, CLAIM_LAPSED])
+@pytest.mark.parametrize("seconds, infra", [(24, True), (23, False), (0, False)])
+def test_managed_loss_uses_event_time_not_sweep_time(board, policy, expiry, seconds, infra):
+    policy["infra_worker_loss_seconds"] = seconds
+    run = board.running(claim_expires_in=expiry, worker_lost="managed_worker_failed")
+    board.conn.execute("UPDATE tasks SET max_retries=1")
+    board.conn.commit()
+    board.tick(failure_limit=1)
+    task = board.state("t_lost")
+    assert task["consecutive_failures"] == (0 if infra else 1)
+    assert task["status"] == ("ready" if infra else "blocked")
+    assert (board.run(run)["outcome"] == "infra_interrupted") is infra
+
+
+def test_infra_cap_is_per_card_rolling_and_sticky(board, policy, monkeypatch):
+    monkeypatch.setattr(time, "time", lambda: NOW)
+    policy.update(infra_retry_limit=1, infra_retry_window_seconds=60)
+    for tid, age in (("t_recent", 5), ("t_old", 61), ("t_other", None)):
+        board.running(tid)
+        if age:
+            board.conn.execute(
+                "INSERT INTO task_runs (task_id, profile, status, outcome, started_at, ended_at) "
+                "VALUES (?, 'fan', 'infra_interrupted', 'infra_interrupted', ?, ?)",
+                (tid, NOW - age - 1, NOW - age))
+    board.conn.execute("UPDATE tasks SET consecutive_failures=1, max_retries=2")
+    board.conn.commit()
+    board.tick(failure_limit=2)
+    board.tick(failure_limit=2)
+    assert board.state("t_recent")["status"] == "blocked", board.state("t_recent")
+    assert board.state("t_old")["status"] == board.state("t_other")["status"] == "ready"
+    assert not board.conn.execute("SELECT 1 FROM tasks WHERE consecutive_failures != 1").fetchone()
+    assert not board.conn.execute("SELECT 1 FROM task_events WHERE kind='gave_up'").fetchone()
+
+
+@pytest.mark.parametrize("enabled, owner", [(False, True), (True, False)])
+def test_default_or_plain_crash_still_trips_breaker(board, policy, monkeypatch, enabled, owner):
+    if not enabled:
+        policy.clear()
+    board.running(owner=owner)
+    board.conn.execute("UPDATE tasks SET max_retries=1")
+    board.conn.commit()
+    monkeypatch.setattr(kbd, "_worker_final_output", lambda *a, **kw: "Gateway draining: update_paused")
+    board.tick(failure_limit=1)
+    assert board.state("t_lost")["status"] == "blocked"
+    assert board.state("t_lost")["consecutive_failures"] == 1
+    assert board.conn.execute("SELECT 1 FROM task_events WHERE kind='gave_up'").fetchone()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("expiry", [900, CLAIM_LAPSED])
+async def test_gateway_drain_before_admission_is_run_scoped(board, policy, monkeypatch, expiry):
+    from hermes_cli import gateway_client, kanban_worker_client as worker
+    from tests.hermes_cli.test_kanban_worker_owner_wait import _owner
+
+    run = board.running(owner=False, claim_expires_in=expiry)
+    params = {"task_id": "t_lost", "run_id": run, "claim_lock": board.state("t_lost")["claim_lock"]}
+    db = board.conn.execute("PRAGMA database_list").fetchone()[2]
+    monkeypatch.setattr(worker.sys, "argv", kbd._worker_argv(None, "fan", None))
+    monkeypatch.setattr(worker, "OWNER_WAIT_S", 0)
+    monkeypatch.setattr(gateway_client, "connect_gateway", _owner(["draining"], []))
+    monkeypatch.delenv("HERMES_TUI_GATEWAY_URL", raising=False)
+    with pytest.raises(gateway_client.GatewayClientError, match="Gateway draining: update_paused"):
+        await worker.run(params, db)
+    board.tick(failure_limit=1)
+    assert board.state("t_lost")["status"] == "ready"
+    assert board.state("t_lost")["consecutive_failures"] == 0
+    assert json.loads(board.run(run)["metadata"])["cause"] == "gateway_restart"
+
+
+def test_no_load_sample_and_terminal_provider_take_normal_paths(board, policy, monkeypatch):
+    monkeypatch.delattr(kbd.os, "getloadavg", raising=False)
+    board.running()
+    monkeypatch.setattr(kbd, "_classify_worker_exit", lambda _: ("terminal_provider", 78))
+    other = kb.create_task(board.conn, title="other", assignee="fan")
+    result = _dispatch(board)
+    assert result.spawned[0][0] == other
+    assert board.state("t_lost")["status"] == "blocked"
+    assert board.state("t_lost")["consecutive_failures"] == 1

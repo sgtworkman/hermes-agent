@@ -430,6 +430,11 @@ model:
 # Disable this only when every review is performed manually from the dashboard.
 kanban:
   review_dispatch: true
+  max_load_average: 0  # defer new claims above this one-minute load; 0 disables
+  infra_requeue: false  # opt in to bounded gateway/owner interruption retries
+  infra_worker_loss_seconds: 0  # also retry managed losses this soon after spawn (0 disables)
+  infra_retry_limit: 2
+  infra_retry_window_seconds: 3600
 
 # =============================================================================
 # Terminal Tool Configuration

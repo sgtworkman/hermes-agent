@@ -218,12 +218,6 @@ def owner_attempt_note(conn, task_id, lost=None) -> str:
     return ""
 
 
-def reclaim_error(conn, task_id, claim_lock) -> str:
-    """A stale-lock reclaim's run error, naming how the attempt ended when the owner recorded it."""
-    note = owner_attempt_note(conn, task_id)
-    return f"stale_lock={claim_lock}" + (f" [{note}]" if note else "")
-
-
 def apply_attempt_note(conn, task_id, pid, dead) -> None:
     """Fold the owner's own record of how the attempt ended into ONE dead worker's booking.
 
