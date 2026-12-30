@@ -1093,7 +1093,12 @@ def run_preflight_compression(
     call/budget in every branch (skip, re-run, timeout) so ``api_call_count`` never
     over-reports; a lock/transient skip, or a proactive pass that timed out on a request
     that fits the window (sent uncompressed), refunds the attempt and leaves the progress
-    blocker unarmed. A forced provider-overflow preflight that any gate blocks fails
+    blocker unarmed. A lock/transient skip on a request that cannot fit the model window
+    with its output reserve (``request_fits_with_output_reserve`` false) does not send: the
+    turn ends with the soft ``compression_deferred`` result, which the chat surfaces as
+    "compression is already running — retry in a moment" instead of a provider
+    context-size rejection (llama.cpp 400). A forced provider-overflow preflight that any
+    gate blocks fails
     closed while still over the window (llama.cpp may silently truncate). ``turn_compaction_guard`` may pause the elective
     pass for the rest of the turn (#163542); a provider-proven overflow pass never consults it."""
     from agent.compaction._feasibility import ensure_compression_feasibility_checked
@@ -1240,6 +1245,25 @@ def run_preflight_compression(
                 v._last_preflight_pressure = None
                 if v.pending_moa_prepared_request is moa_prepared_request:
                     v.pending_moa_prepared_request = None
+                if (
+                    _noop_signal
+                    and not _send_uncompressed
+                    and not provider_overflow_preflight
+                    and not request_fits_with_output_reserve(agent, request_pressure_tokens)
+                ):
+                    # The only pass that could shrink the request was skipped (a held
+                    # compaction lock or a transient pause) while the request cannot fit the
+                    # model window with its output reserve. Sending it would only earn a
+                    # provider context-size rejection (llama.cpp 400
+                    # exceed_context_size_error), which the chat surfaces as a generic error
+                    # while the concurrent compaction is already finishing. End the turn with
+                    # the soft, retryable compression_deferred result instead — never
+                    # compression_exhausted (the gateway resets the session on that).
+                    agent._persist_session(v.messages, v.conversation_history)
+                    return _done("return", _compression_deferred_result(
+                        agent, v.messages, v.api_call_count,
+                        reason="lock" if _noop_signal == "lock" else "transient_block",
+                    ))
             else:
                 _reset_retry_state_after_compaction(agent)
                 turn_compaction_guard.note_compaction(
